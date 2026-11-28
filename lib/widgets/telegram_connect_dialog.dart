@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../models/department.dart';
 import '../services/api_service.dart';
 import '../services/auth_service.dart';
 import '../services/telegram_service.dart';
@@ -31,6 +32,14 @@ class _TelegramConnectDialogState extends State<TelegramConnectDialog> {
   bool? _telegramLinked;
   String? _linkCode;
   bool _isLinkLoading = false;
+
+  // PR #50፦ ለአንድ ክፍል ቀጥታ መልእክት (ፅ/ቤት ብቻ)። ቦቱ
+  // ለእያንዳንዱ የተገናኘ ተጠቃሚ በተናጠል ይልካል።
+  Department? _dmDepartment;
+  final TextEditingController _dmMessageController = TextEditingController();
+  bool _isSendingDm = false;
+  String? _dmResult;
+  bool _dmResultIsError = false;
 
   // 2026-11-26 (M3): only the office (super admin) and the education
   // department may change the bot token. For everyone else the token
@@ -100,6 +109,58 @@ class _TelegramConnectDialogState extends State<TelegramConnectDialog> {
           backgroundColor: AppTheme.redDanger,
         ),
       );
+    }
+  }
+
+  @override
+  void dispose() {
+    _idController.dispose();
+    _tokenController.dispose();
+    _dmMessageController.dispose();
+    super.dispose();
+  }
+
+  /// PR #50፦ ለአንድ ክፍል ቀጥታ መልእክት መላክ (ፅ/ቤት ብቻ)።
+  /// ማንም የተገናኘ ተጠቃሚ ከሌለ ሰርቨሩ notLinked ይመልሳል —
+  /// ስህተት አይደለም፤ መልእክቱ በ app ደወል ውስጥ ይታያል።
+  Future<void> _sendDirectMessage() async {
+    final dept = _dmDepartment;
+    final text = _dmMessageController.text.trim();
+    if (dept == null || text.isEmpty || _isSendingDm) return;
+    setState(() {
+      _isSendingDm = true;
+      _dmResult = null;
+    });
+    final result = await ApiService().sendDirectMessage(
+      departmentId: dept.id,
+      message: text,
+    );
+    if (!mounted) return;
+    setState(() => _isSendingDm = false);
+    if (result['success'] == true) {
+      final sent = (result['sent'] as List?) ?? [];
+      final failed = (result['failed'] as List?) ?? [];
+      final notLinked = result['notLinked'] == true;
+      if (notLinked) {
+        setState(() {
+          _dmResult = result['message']?.toString() ??
+              'ይህ ክፍል ገና Telegram አላገናኘም — መጀመሪያ Telegram ማገናኘት አለበት';
+          _dmResultIsError = false;
+        });
+      } else {
+        setState(() {
+          _dmResult = failed.isEmpty
+              ? 'ተልኳል — ${sent.length} ሰዎች'
+              : 'ተልኳል — ${sent.length} ሰዎች፣ ${failed.length} ሰዎች አልደረሳቸውም';
+          _dmResultIsError = failed.isNotEmpty;
+          if (failed.isEmpty) _dmMessageController.clear();
+        });
+      }
+    } else {
+      setState(() {
+        _dmResult = result['message']?.toString() ?? 'መልእክት መላክ አልተቻለም።';
+        _dmResultIsError = true;
+      });
     }
   }
 
@@ -404,6 +465,99 @@ class _TelegramConnectDialogState extends State<TelegramConnectDialog> {
                     ],
                   ],
                 ),
+
+              // ── PR #50፦ ለአንድ ክፍል ቀጥታ መልእክት (ፅ/ቤት ብቻ) ──────────
+              // ቦቱ ለእያንዳንዱ የተገናኘ ተጠቃሚ በተናጠል ይልካል፤
+              // ገና ያልተገናኘ ክፍል መልእክቱን በ app ደወል ውስጥ ያያል።
+              if (AuthService.isSuperAdmin) ...[
+                const SizedBox(height: 20),
+                const Divider(),
+                const SizedBox(height: 8),
+                const Text(
+                  'ለአንድ ክፍል መልእክት ላክ፦',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'ቦቱ መልእክቱን ለተመረጠው ክፍል በተገናኙት ተጠቃሚዎች Telegram በተናጠል ይልካል። ክፍሉ ገና Telegram ካላገናኘ መልእክቱ በ app ማሳወቂያ (ደወል) ውስጥ ይታያል።',
+                  style: TextStyle(fontSize: 11, color: Colors.grey),
+                ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<Department>(
+                  value: _dmDepartment,
+                  hint: const Text('ክፍል ምረጥ', style: TextStyle(fontSize: 13)),
+                  isExpanded: true,
+                  items: Department.allDepartments
+                      .map((d) => DropdownMenuItem<Department>(
+                            value: d,
+                            child: Text(d.name, style: const TextStyle(fontSize: 13)),
+                          ))
+                      .toList(),
+                  onChanged: _isSendingDm
+                      ? null
+                      : (d) => setState(() => _dmDepartment = d),
+                  decoration: const InputDecoration(
+                    border: OutlineInputBorder(),
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _dmMessageController,
+                  maxLines: 4,
+                  minLines: 3,
+                  enabled: !_isSendingDm,
+                  onChanged: (_) => setState(() {}),
+                  decoration: const InputDecoration(
+                    hintText: 'መልእክቱን እዚህ ጻፍ…',
+                    border: OutlineInputBorder(),
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: ElevatedButton.icon(
+                    onPressed: (_isSendingDm ||
+                            _dmDepartment == null ||
+                            _dmMessageController.text.trim().isEmpty)
+                        ? null
+                        : _sendDirectMessage,
+                    icon: _isSendingDm
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                          )
+                        : const Icon(Icons.send, size: 18),
+                    label: Text(_isSendingDm ? 'በመላክ ላይ…' : 'ላክ',
+                        style: const TextStyle(fontSize: 13)),
+                    style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF0088CC)),
+                  ),
+                ),
+                if (_dmResult != null) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: _dmResultIsError ? Colors.red.shade50 : Colors.green.shade50,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: _dmResultIsError ? Colors.red.shade300 : Colors.green.shade300,
+                      ),
+                    ),
+                    child: Text(
+                      _dmResult!,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: _dmResultIsError ? Colors.red.shade800 : Colors.green.shade800,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
             ],
           ),
         ),

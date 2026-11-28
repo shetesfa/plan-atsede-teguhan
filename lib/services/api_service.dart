@@ -774,6 +774,43 @@ class ApiService {
     }
   }
 
+  // 15c. ለአንድ ክፍል ቀጥታ መልእክት (PR #50)፦ ፅ/ቤት ለአንድ ክፍል
+  // በ Telegram በተናጠል ይልካል (ሰርቨር relay)። የተገናኙ
+  // ተጠቃሚዎች ሲኖሩ sent/failed ይመለሳል፤ ማንም ካልተገናኘ
+  // notLinked true ነው — ስህተት አይደለም፣ መልእክቱ በ app
+  // ደወል ውስጥ ግን ይታያል።
+  Future<Map<String, dynamic>> sendDirectMessage({
+    required String departmentId,
+    required String message,
+  }) async {
+    final url = Uri.parse('$baseUrl/notify.php');
+    try {
+      final res = await http.post(
+        url,
+        headers: _headers,
+        body: jsonEncode({
+          'action': 'direct_message',
+          'department_id': departmentId,
+          'message': message,
+        }),
+      ).timeout(const Duration(seconds: 60));
+      final data = jsonDecode(res.body);
+      if (res.statusCode == 200 && data['status'] == 'success') {
+        final d = data['data'] as Map<String, dynamic>? ?? {};
+        return {
+          'success': true,
+          'sent': (d['sent'] as List?)?.map((e) => e.toString()).toList() ?? [],
+          'failed': (d['failed'] as List?)?.map((e) => e.toString()).toList() ?? [],
+          'notLinked': d['not_linked'] == true,
+          'message': d['message']?.toString() ?? '',
+        };
+      }
+      return {'success': false, 'message': data['message'] ?? 'መልእክት መላክ አልተቻለም'};
+    } catch (e) {
+      return {'success': false, 'message': 'የአውታረ-መረብ ስህተት፦ $e'};
+    }
+  }
+
   // 16. Telegram አገናኝ ማቋረጥ (PR #31)
   Future<Map<String, dynamic>> unlinkTelegram() async {
     final url = Uri.parse('$baseUrl/auth.php?action=unlink_telegram');
