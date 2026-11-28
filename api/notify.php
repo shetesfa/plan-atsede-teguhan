@@ -151,6 +151,83 @@ try {
         // send_notice attaches the office approve/reject buttons
         // when report_id is present.
         $url = $base . '/api/send_notice';
+    } elseif ($action === 'direct_message') {
+        // ለአንድ ክፍል ቀጥታ መልእክት — የጽ/ቤት (Super Admin) ብቻ።
+        // 2026-11-28 (PR #50): ቦቱ ለእያንዳንዱ የተገናኘ ተጠቃሚ
+        // በተናጠል ይልካል — ግሩፕ fallback አይደለም። ተቀባዮቹ
+        // ከሰርቨር በኩል ብቻ ነው የሚወሰኑት፤ ደንበኛው ክፍልን
+        // መምረጥ ብቻ ነው የሚችለው፣ chat id መምረጥ አይችልም።
+        // This branch answers for itself and never reaches the
+        // shared single-recipient send below (jsonResponse exits).
+        requireSuperAdmin($auth);
+        $deptId = trim((string)($input['department_id'] ?? ''));
+        if ($deptId === '') {
+            jsonError('ክፍል አልተመረጠም', 400);
+        }
+        $deptStmt = $pdo->prepare("SELECT id, name FROM departments WHERE id = ? LIMIT 1");
+        $deptStmt->execute([$deptId]);
+        $dept = $deptStmt->fetch();
+        if (!$dept) {
+            jsonError('ክፍሉ አልተገኘም', 400);
+        }
+
+        // Active users of that department with a linked Telegram.
+        $recStmt = $pdo->prepare("SELECT username, telegram_chat_id FROM users WHERE department_id = ? AND status = 'active' AND telegram_chat_id IS NOT NULL AND TRIM(telegram_chat_id) <> ''");
+        $recStmt->execute([$deptId]);
+        $recipients = $recStmt->fetchAll();
+
+        // App bell (PR #49): the message also lands in the app, so
+        // the department sees it even without Telegram. Best effort —
+        // a failed insert never fails the Telegram send.
+        // NOTE: notifications.type is an ENUM with no 'direct_message'
+        // value and this PR adds no migration, so the row uses
+        // 'announcement' — the bell already renders it (campaign icon).
+        try {
+            $notifId = 'notif_' . uniqid();
+            $notifStmt = $pdo->prepare("INSERT INTO notifications (id, department_id, title, message, type) VALUES (?, ?, ?, ?, 'announcement')");
+            $notifStmt->execute([$notifId, $deptId, 'ከፅ/ቤት መልእክት', $message]);
+        } catch (Throwable $e) {
+            error_log('notify.php direct_message: bell insert failed: ' . $e->getMessage());
+        }
+
+        if (empty($recipients)) {
+            // No linked user is an expected state, not an error —
+            // the app bell above is that department's channel.
+            logAudit($pdo, 'telegram_relay', 'notifications', 'direct_message', (int)$auth['user_id'], $auth['department_id'], ['action' => 'direct_message', 'department_id' => $deptId, 'not_linked' => true]);
+            jsonResponse([
+                'ok' => true,
+                'sent' => [],
+                'failed' => [],
+                'not_linked' => true,
+                'message' => 'ይህ ክፍል ገና Telegram አላገናኘም — መጀመሪያ Telegram ማገናኘት አለበት',
+            ]);
+        }
+
+        // The office text is user input — escape it for the HTML
+        // parse mode so a stray "<" cannot break the send.
+        $telegramText = "🏛 <b>ከፅ/ቤት መልእክት፦</b>\n\n" . htmlspecialchars($message, ENT_QUOTES, 'UTF-8');
+        $sent = [];
+        $failed = [];
+        foreach ($recipients as $r) {
+            $chatId = trim((string)$r['telegram_chat_id']);
+            $result = notifyPostJson($base . '/api/telegram/sendMessage', ['chat_id' => $chatId, 'text' => $telegramText, 'parse_mode' => 'HTML'], $secret);
+            $body = is_array($result['body']) ? $result['body'] : [];
+            if (empty($result['transport_error']) && ($body['ok'] ?? false) === true) {
+                $sent[] = (string)$r['username'];
+            } else {
+                $failed[] = (string)$r['username'];
+            }
+        }
+        logAudit($pdo, 'telegram_relay', 'notifications', 'direct_message', (int)$auth['user_id'], $auth['department_id'], ['action' => 'direct_message', 'department_id' => $deptId, 'sent' => $sent, 'failed' => $failed]);
+        jsonResponse([
+            'ok' => true,
+            'sent' => $sent,
+            'failed' => $failed,
+            'not_linked' => false,
+            'message' => count($sent) > 0
+                ? 'ተልኳል — ' . count($sent) . ' ሰዎች'
+                : 'መልእክት መላክ አልተቻለም',
+        ]);
     } else {
         jsonError('ያልታወቀ ተግባር', 400);
     }
