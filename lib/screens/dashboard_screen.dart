@@ -1,12 +1,17 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import '../models/department.dart';
 import '../models/plan_item.dart';
 import '../models/unplanned_activity.dart';
+import '../services/api_service.dart';
 import '../services/auth_service.dart';
+import '../services/notification_service.dart';
 import '../widgets/telegram_connect_dialog.dart';
 import '../theme/app_theme.dart';
 import 'document_editor_screen.dart';
 import 'change_password_screen.dart';
+import 'office_reports_screen.dart';
 import 'user_management_screen.dart';
 
 class DashboardScreen extends StatelessWidget {
@@ -33,6 +38,9 @@ class DashboardScreen extends StatelessWidget {
     List<PlanItem> postponedPlans,
     List<PlanItem> reportedPlans,
   ) {
+    // PR #49: refresh the server notifications when the sheet opens,
+    // so the list is never stale.
+    NotificationService().fetchNotifications();
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -45,8 +53,13 @@ class DashboardScreen extends StatelessWidget {
             borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
           ),
           child: DefaultTabController(
-            length: 3,
-            child: Column(
+            length: 4,
+            // PR #49: the sheet listens to the notification service, so
+            // the server tab and its unread count refresh when the 60 s
+            // poll brings new items.
+            child: ListenableBuilder(
+              listenable: NotificationService(),
+              builder: (_, _) => Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Center(
@@ -99,6 +112,14 @@ class DashboardScreen extends StatelessWidget {
                     Tab(text: '🚨 ያዘገዩ (${overduePlans.length})'),
                     Tab(text: '📅 የተላለፉ (${postponedPlans.length})'),
                     Tab(text: '📋 ሪፖርቶች (${reportedPlans.length})'),
+                    // PR #49: server notifications — the same events the
+                    // bot sends to Telegram (report arrived / approved /
+                    // revision requested). Count = unread, live.
+                    Tab(
+                      text: NotificationService().unreadCount > 0
+                          ? '💬 ማሳወቂያዎች (${NotificationService().unreadCount})'
+                          : '💬 ማሳወቂያዎች',
+                    ),
                   ],
                 ),
                 const Divider(height: 1),
@@ -218,15 +239,231 @@ class DashboardScreen extends StatelessWidget {
                                 );
                               },
                             ),
+
+                      // 4. የሰርቨር ማሳወቂያዎች (PR #49) — report arrived /
+                      // approved / revision requested, and announcements.
+                      // The bot sends the same events to Telegram; the
+                      // app now shows them too, with a pop-up on arrival.
+                      _buildServerNotificationsTab(context, ctx),
                     ],
                   ),
                 ),
               ],
+              ),
             ),
           ),
         );
       },
     );
+  }
+
+  // ------------------------------------------------------------------
+  // PR #49 — server notifications tab (4th tab of the bell sheet).
+  // ------------------------------------------------------------------
+
+  /// Icon + colour for a server notification by type.
+  (IconData, Color) _notificationIcon(AppNotification n) {
+    switch (n.type) {
+      case 'report_submitted':
+        return (Icons.description_rounded, AppTheme.blueInfo);
+      case 'report_approved':
+        return (Icons.check_circle_rounded, AppTheme.greenSuccess);
+      case 'revision_requested':
+        return (Icons.warning_amber_rounded, AppTheme.amberWarning);
+      case 'announcement':
+        return (Icons.campaign_rounded, AppTheme.purpleAccent);
+      default:
+        return (Icons.notifications_rounded, AppTheme.primaryMaroon);
+    }
+  }
+
+  /// Relative time for a server `created_at` stamp ("2026-11-28
+  /// 21:30:00"). The server runs on Africa/Addis_Ababa, same as the
+  /// device, so the stamp is parsed as local time. Unparseable
+  /// stamps are shown as-is.
+  String _relativeTime(String createdAt) {
+    final parsed = DateTime.tryParse(createdAt);
+    if (parsed == null) return createdAt;
+    final diff = DateTime.now().difference(parsed);
+    if (diff.isNegative || diff.inMinutes < 1) return 'አሁን';
+    if (diff.inMinutes < 60) return '${diff.inMinutes} ደቂቃ በፊት';
+    if (diff.inHours < 24) return '${diff.inHours} ሰዓት በፊት';
+    if (diff.inDays == 1) return 'ትናንት';
+    if (diff.inDays < 7) return '${diff.inDays} ቀን በፊት';
+    return createdAt;
+  }
+
+  /// The 4th tab: the server notifications list. Unread rows are
+  /// highlighted; tapping one marks it read and opens its report or
+  /// plan when one can be opened safely.
+  Widget _buildServerNotificationsTab(
+    BuildContext dashboardCtx,
+    BuildContext sheetCtx,
+  ) {
+    final service = NotificationService();
+    final items = service.notifications;
+    final unread = service.unreadCount;
+    if (!service.hasLoaded && items.isEmpty) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (items.isEmpty) {
+      return _buildEmptyState(
+          'እስካሁን ምንም ማሳወቂያ የለም።', Icons.notifications_off_outlined);
+    }
+    return Column(
+      children: [
+        if (unread > 0)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TextButton.icon(
+                  onPressed: () => service.markAllAsRead(),
+                  icon: const Icon(Icons.done_all, size: 16),
+                  label: const Text('ሁሉንም አንብቤአለሁ'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: AppTheme.primaryMaroon,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        Expanded(
+          child: ListView.builder(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+            itemCount: items.length,
+            itemBuilder: (c, i) {
+              final n = items[i];
+              final (icon, color) = _notificationIcon(n);
+              final canOpen = n.targetId != null &&
+                  n.targetId!.isNotEmpty &&
+                  const {
+                    'report_submitted',
+                    'report_approved',
+                    'revision_requested',
+                  }.contains(n.type);
+              return Container(
+                margin: const EdgeInsets.only(bottom: 10),
+                decoration: BoxDecoration(
+                  color: n.isRead
+                      ? Colors.white
+                      : AppTheme.primaryMaroon.withAlpha(12),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: n.isRead
+                        ? AppTheme.borderLight
+                        : AppTheme.primaryMaroon.withAlpha(60),
+                  ),
+                ),
+                child: ListTile(
+                  contentPadding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                  leading: CircleAvatar(
+                    backgroundColor: color,
+                    child: Icon(icon, color: Colors.white, size: 20),
+                  ),
+                  title: Text(
+                    n.title,
+                    style: TextStyle(
+                      fontWeight:
+                          n.isRead ? FontWeight.normal : FontWeight.bold,
+                      fontSize: 13,
+                    ),
+                  ),
+                  subtitle: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const SizedBox(height: 2),
+                      Text(
+                        n.message,
+                        style: const TextStyle(
+                            fontSize: 11, color: AppTheme.textSecondary),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        _relativeTime(n.createdAt),
+                        style: const TextStyle(
+                            fontSize: 10, color: AppTheme.textMuted),
+                      ),
+                    ],
+                  ),
+                  trailing: n.isRead
+                      ? (canOpen
+                          ? const Icon(Icons.arrow_forward_ios,
+                              size: 14, color: AppTheme.textMuted)
+                          : null)
+                      : Container(
+                          width: 10,
+                          height: 10,
+                          decoration: const BoxDecoration(
+                            color: AppTheme.primaryMaroon,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                  onTap: () =>
+                      _onServerNotificationTap(dashboardCtx, sheetCtx, n),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Tapping a server notification marks it read, then — when its
+  /// target_id is a report the user can open — navigates to it: a new
+  /// report awaiting review opens Office Review (office only); a
+  /// decision on my own report opens my department's Plans page,
+  /// where the office decision shows on the plan card (PR #44).
+  /// Anything else (announcement, no target, report deleted meanwhile)
+  /// only marks it read. The read is fire-and-forget — the row and
+  /// the badge update at once from the local state, and a slow
+  /// network must never hold up the navigation.
+  Future<void> _onServerNotificationTap(
+    BuildContext dashboardCtx,
+    BuildContext sheetCtx,
+    AppNotification n,
+  ) async {
+    unawaited(NotificationService().markAsRead(n.id));
+    final targetId = n.targetId;
+    const reportTypes = {
+      'report_submitted',
+      'report_approved',
+      'revision_requested',
+    };
+    if (targetId == null ||
+        targetId.isEmpty ||
+        !reportTypes.contains(n.type)) {
+      return;
+    }
+    // target_id is a report id — resolve it to its plan's department.
+    String? reportDeptId;
+    try {
+      final reports = await ApiService().getReports();
+      for (final r in reports) {
+        if (r['id'] == targetId) {
+          reportDeptId = r['department_id']?.toString();
+          break;
+        }
+      }
+    } catch (_) {}
+    if (!sheetCtx.mounted) return; // user closed the sheet meanwhile
+    Navigator.pop(sheetCtx);
+    if (n.type == 'report_submitted' && AuthService.isSuperAdmin) {
+      if (dashboardCtx.mounted) {
+        Navigator.of(dashboardCtx).push(
+          MaterialPageRoute(builder: (_) => const OfficeReportsScreen()),
+        );
+      }
+      return;
+    }
+    final deptId = reportDeptId ?? AuthService.currentDepartment?.id;
+    if (deptId == null || deptId.isEmpty) return;
+    onSelectDepartment(deptId);
   }
 
   Widget _buildEmptyState(String text, IconData icon) {
@@ -285,34 +522,44 @@ class DashboardScreen extends StatelessWidget {
       appBar: AppBar(
         title: Text(isSuper ? 'የፅ/ቤት ማዕከላዊ መቆጣጠሪያ' : '${currentDept?.name}'),
         actions: [
-          // የማሳወቂያ ደወል
-          Stack(
-            alignment: Alignment.center,
-            children: [
-              IconButton(
-                icon: const Icon(Icons.notifications_outlined, color: Colors.white),
-                tooltip: 'ማሳወቂያዎች',
-                onPressed: () => _showNotificationsSheet(context, overduePlans, postponedPlans, reportedPlans),
-              ),
-              if (totalNotifications > 0)
-                Positioned(
-                  right: 8,
-                  top: 8,
-                  child: Container(
-                    padding: const EdgeInsets.all(4),
-                    decoration: const BoxDecoration(
-                      color: AppTheme.brightGold,
-                      shape: BoxShape.circle,
-                    ),
-                    constraints: const BoxConstraints(minWidth: 16, minHeight: 16),
-                    child: Text(
-                      '$totalNotifications',
-                      style: const TextStyle(color: AppTheme.darkMaroon, fontSize: 10, fontWeight: FontWeight.bold),
-                      textAlign: TextAlign.center,
-                    ),
+          // የማሳወቂያ ደወል (PR #49: the badge shows the server unread
+          // count once the service has loaded; before that it falls
+          // back to the overdue + postponed plan count, as before).
+          ListenableBuilder(
+            listenable: NotificationService(),
+            builder: (_, _) {
+              final service = NotificationService();
+              final badgeCount =
+                  service.hasLoaded ? service.unreadCount : totalNotifications;
+              return Stack(
+                alignment: Alignment.center,
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.notifications_outlined, color: Colors.white),
+                    tooltip: 'ማሳወቂያዎች',
+                    onPressed: () => _showNotificationsSheet(context, overduePlans, postponedPlans, reportedPlans),
                   ),
-                ),
-            ],
+                  if (badgeCount > 0)
+                    Positioned(
+                      right: 8,
+                      top: 8,
+                      child: Container(
+                        padding: const EdgeInsets.all(4),
+                        decoration: const BoxDecoration(
+                          color: AppTheme.brightGold,
+                          shape: BoxShape.circle,
+                        ),
+                        constraints: const BoxConstraints(minWidth: 16, minHeight: 16),
+                        child: Text(
+                          '$badgeCount',
+                          style: const TextStyle(color: AppTheme.darkMaroon, fontSize: 10, fontWeight: FontWeight.bold),
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
           ),
           // 2026-11-26 (M3): the bot token may only be changed by the
           // office (super admin) and the education department — other
