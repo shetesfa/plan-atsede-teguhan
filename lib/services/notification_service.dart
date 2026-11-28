@@ -47,7 +47,10 @@ class AppNotification {
 /// an in-app list — nothing ever arrived when the app was closed. It now:
 ///  * initialises flutter_local_notifications with the device timezone,
 ///  * asks for notification permission (Android 13+ / iOS),
-///  * can show an immediate notification and schedule plan reminders.
+///  * can show an immediate notification and schedule plan reminders,
+///  * pops a banner for each genuinely new server notification (PR #49),
+///    like the bot's Telegram message — the first fetch seeds the seen
+///    set quietly, so the 57 old unread items never spam the user at once.
 ///
 /// LIMITATION (honest): plan dates are free-text Ethiopian-month strings
 /// (e.g. "መስከረም", "ጥር 10 እስከ 12", "መስ (…)"), not real dates — see
@@ -67,6 +70,19 @@ class NotificationService extends ChangeNotifier {
   List<AppNotification> _notifications = [];
   int _unreadCount = 0;
   Timer? _timer;
+
+  // PR #49: ids the new-arrival pop-up has already seen, and whether the
+  // first fetch has seeded them. A different user / department logging
+  // in re-seeds quietly (see fetchNotifications).
+  final Set<String> _seenIds = {};
+  bool _firstFetchDone = false;
+  String? _lastDept;
+  bool _hasLoaded = false;
+
+  /// True once the first server fetch has returned (successfully).
+  /// The dashboard bell shows the server unread count only after this;
+  /// before it, it falls back to the overdue + postponed plan count.
+  bool get hasLoaded => _hasLoaded;
 
   List<AppNotification> get notifications => List.unmodifiable(_notifications);
   int get unreadCount => _unreadCount;
@@ -160,8 +176,12 @@ class NotificationService extends ChangeNotifier {
     }
   }
 
-  /// Shows an immediate local notification.
-  Future<void> showNotification(String title, String body) async {
+  /// Shows an immediate local notification. [notificationId] lets
+  /// callers give each notification a stable id (e.g. one per server
+  /// notification) so two arrivals in the same second do not overwrite
+  /// each other; without it a timestamp id is used.
+  Future<void> showNotification(String title, String body,
+      {int? notificationId}) async {
     if (!_localReady) {
       debugPrint('NotificationService: local notifications not ready; '
           'dropping "$title"');
@@ -169,7 +189,7 @@ class NotificationService extends ChangeNotifier {
     }
     try {
       await _local.show(
-        DateTime.now().millisecondsSinceEpoch ~/ 1000,
+        notificationId ?? DateTime.now().millisecondsSinceEpoch ~/ 1000,
         title,
         body,
         _details,
@@ -405,7 +425,11 @@ class NotificationService extends ChangeNotifier {
   }
 
   // ------------------------------------------------------------------
-  // Server notifications (in-app list only, while the app is open).
+  // Server notifications — in-app list + new-arrival pop-up, while
+  // the app is open. There is NO push when the app is closed (that
+  // would need FCM); the list + badge are the web story too, since
+  // the local-notifications plugin has no web implementation and
+  // showNotification silently does nothing there (caught inside).
   // ------------------------------------------------------------------
 
   Future<void> fetchNotifications() async {
@@ -415,7 +439,35 @@ class NotificationService extends ChangeNotifier {
       final rawList = res['notifications'] as List? ?? [];
       _notifications = rawList.map((e) => AppNotification.fromJson(e)).toList();
       _unreadCount = res['unread_count'] as int? ?? _notifications.where((n) => !n.isRead).length;
+      // PR #49: new-arrival pop-up, "like bot". A different user /
+      // department logging in re-seeds quietly for the new account.
+      if (dept != _lastDept) {
+        _lastDept = dept;
+        _firstFetchDone = false;
+        _seenIds.clear();
+      }
+      final fresh = <AppNotification>[];
+      if (!_firstFetchDone) {
+        // First fetch seeds the seen set WITHOUT popping — otherwise
+        // the user gets spammed with every old unread item at once.
+        _seenIds.addAll(_notifications.map((n) => n.id));
+        _firstFetchDone = true;
+      } else {
+        for (final n in _notifications) {
+          if (_seenIds.add(n.id)) fresh.add(n);
+        }
+      }
+      _hasLoaded = true;
       notifyListeners();
+      // Pop AFTER notifyListeners, so the list and the bell badge
+      // update first. On the web this silently does nothing.
+      for (final n in fresh) {
+        await showNotification(
+          n.title,
+          n.message,
+          notificationId: n.id.hashCode & 0x7fffffff,
+        );
+      }
     } catch (_) {}
   }
 
