@@ -73,7 +73,21 @@ class _PlansScreenState extends State<PlansScreen> {
         if (planId.isEmpty) continue;
         grouped.putIfAbsent(planId, () => []).add(r);
       }
-      if (mounted) setState(() => _reportsByPlan = grouped);
+      if (mounted) {
+        setState(() {
+          _reportsByPlan = grouped;
+          // 2026-11-28: reportDetails is a CLIENT-ONLY field, set in
+          // memory when a report is submitted — it is not a server
+          // field. After a report is deleted (e.g. in Office Review),
+          // the plan's stale banner would linger until a full reload.
+          // Clear it on every plan the server says has no reports; a
+          // just-submitted report IS in the grouped map, so the submit
+          // flow's local banner is never cleared by this.
+          for (final p in widget.plans) {
+            if (!grouped.containsKey(p.id)) p.reportDetails = null;
+          }
+        });
+      }
     } catch (_) {}
   }
 

@@ -493,6 +493,10 @@ if ($method === 'POST' && $action === 'review') {
 // 4. ሪፖርት መሰረዝ (DELETE Report — ፅ/ቤት ብቻ፤ soft delete)
 // Audit fix 2026-11-25: there was no way to remove a report at all
 // (the live test report could only be deleted straight from the DB).
+// 2026-11-28: deleting a report also rolls the plan back — POST sets
+// the plan's progress_percent + status on submit, so without a rollback
+// the plan would keep the deleted report's values forever (progress
+// and the Dashboard count would never come down).
 if ($method === 'DELETE') {
     requireSuperAdmin($auth);
     $id = $_GET['id'] ?? (getJsonInput()['id'] ?? null);
@@ -501,8 +505,49 @@ if ($method === 'DELETE') {
         jsonError('የሪፖርት መለያ (id) ያስፈልጋል', 400);
     }
 
-    $stmt = $pdo->prepare("UPDATE reports SET is_deleted = 1, version = version + 1 WHERE id = ?");
-    $stmt->execute([$id]);
+    // የሪፖርቱን እቅድ + እድገት ከመሰረዙ በፊት ማግኘት — ከተሰረዘ በኋላ
+    // መልሰን ማግኘት አንችልም (is_deleted = 1 ስለሚሆን)።
+    $repStmt = $pdo->prepare("SELECT plan_id, progress_percent FROM reports WHERE id = ? AND is_deleted = 0 LIMIT 1");
+    $repStmt->execute([$id]);
+    $rep = $repStmt->fetch();
+
+    try {
+        $pdo->beginTransaction();
+
+        $stmt = $pdo->prepare("UPDATE reports SET is_deleted = 1, version = version + 1 WHERE id = ?");
+        $stmt->execute([$id]);
+
+        // Safe rollback: እቅዱን መልስ የሚደረገው እቅዱ አሁን ያለው እድገት
+        // ከተሰረዘው ሪፖርት እድገት ጋር ሲጣጣም ብቻ ነው — ሪፖርቱ ከገባ በኋላ
+        // እቅዱ እድገት ከተቀየረ እቅዱን አንነካም (የአዲሱን ለውጥ እንጠብቃለን)።
+        if ($rep && !empty($rep['plan_id'])) {
+            $planId = $rep['plan_id'];
+            $planStmt = $pdo->prepare("SELECT progress_percent FROM plans WHERE id = ? LIMIT 1");
+            $planStmt->execute([$planId]);
+            $planProgress = $planStmt->fetchColumn();
+            if ($planProgress !== false && (int)$planProgress === (int)$rep['progress_percent']) {
+                // የቀረው አዲሱ ሪፖርት (ካለ) እቅዱን ይወስናል።
+                $lastStmt = $pdo->prepare("SELECT progress_percent FROM reports WHERE plan_id = ? AND is_deleted = 0 ORDER BY created_at DESC, updated_at DESC LIMIT 1");
+                $lastStmt->execute([$planId]);
+                $lastProgress = $lastStmt->fetchColumn();
+                if ($lastProgress === false) {
+                    $newProgress = 0;
+                    $newStatus = 'pending';
+                } else {
+                    $newProgress = (int)$lastProgress;
+                    $newStatus = $newProgress >= 100 ? 'completed' : ($newProgress > 0 ? 'in_progress' : 'pending');
+                }
+                $pUpdate = $pdo->prepare("UPDATE plans SET progress_percent = ?, status = ?, version = version + 1 WHERE id = ?");
+                $pUpdate->execute([$newProgress, $newStatus, $planId]);
+            }
+        }
+
+        $pdo->commit();
+    } catch (\Exception $e) {
+        $pdo->rollBack();
+        error_log('reports.php DELETE rollback failed: ' . $e->getMessage());
+        jsonError('ሪፖርቱን መሰረዝ አልተቻለም', 500);
+    }
 
     logAudit($pdo, 'delete_report', 'reports', $id, $auth['user_id'], $auth['department_id']);
     jsonResponse(['message' => 'ሪፖርቱ በተሳካ ሁኔታ ተሰርዟል', 'id' => $id]);
