@@ -47,6 +47,7 @@ if ($method === 'GET') {
             JOIN departments d ON r.department_id = d.id
             LEFT JOIN plans p ON r.plan_id = p.id
             WHERE r.id = ? AND r.is_deleted = 0
+              AND (p.id IS NULL OR p.is_deleted = 0)
             LIMIT 1
         ");
         $stmt->execute([$id]);
@@ -68,12 +69,15 @@ if ($method === 'GET') {
         jsonResponse($report);
     }
 
+    // 2026-11-28: የተሰረዘ እቅድ ሪፖርት በዝርዝሩ አይታይም — Dashboard ቆጠራው
+    // ከሕይወት ያሉ እቅዶች ብቻ ስለሚቆጥር ዝርዝሩም ከቆጠራው ጋር ይጣጣማል።
     $sql = "
         SELECT r.*, d.name AS department_name, d.short_name AS department_short_name, p.main_task AS plan_title
         FROM reports r
         JOIN departments d ON r.department_id = d.id
         LEFT JOIN plans p ON r.plan_id = p.id
         WHERE r.is_deleted = 0
+          AND (p.id IS NULL OR p.is_deleted = 0)
     ";
     $params = [];
 
