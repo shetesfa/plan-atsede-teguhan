@@ -690,7 +690,7 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
           child: TextButton(
             onPressed: isLoading ? null : _showResetPasswordDialog,
             child: const Text(
-              'የይለፍ ቃል ረሳህ?',
+              'የይለፍ ቃል ረሱ?',
               style: TextStyle(fontSize: 13, color: AppTheme.primaryMaroon, fontWeight: FontWeight.w600),
             ),
           ),

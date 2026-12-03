@@ -270,6 +270,10 @@ class _PlanCalendarScreenState extends State<PlanCalendarScreen> {
     final success = await TelegramService.sendMessage(
       text: buffer.toString(),
       relayAction: 'overdue_alert',
+      // 2026-12-04 (PR #52): ማስጠንቀቂያው ወደ ግሩፕ ይላካል —
+      // የተዋቀረው የግሩፕ Chat ID ከአፑ ይላካል፤ ካልተዋቀረ
+      // ሰርቨሩ ወደ ጽ/ቤት chat ይመለሳል።
+      relayChatId: TelegramService.savedChatId,
     );
     setState(() => isSendingAlert = false);
 
@@ -941,7 +945,7 @@ class _PlanCalendarScreenState extends State<PlanCalendarScreen> {
                       icon: isSendingAlert
                           ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
                           : const Icon(Icons.send_rounded, size: 14, color: Colors.white),
-                      label: const Text('ማስጠንቀቂያ ላክ', style: TextStyle(fontSize: 11, color: Colors.white)),
+                      label: const Text('ማስጠንቀቂያ ይላክ', style: TextStyle(fontSize: 11, color: Colors.white)),
                     ),
                   const SizedBox(width: 6),
                   ElevatedButton.icon(

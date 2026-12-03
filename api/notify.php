@@ -48,6 +48,44 @@ function notifyOfficeChatId(array $auth, PDO $pdo, bool $allowSenderFallback): ?
     return null;
 }
 
+// መልእክትን በ "\n" ድንበር መከፋፈል — እያንዳንዱ ክፍል ከ $limit
+// ፊደላት አይበልጥም (Telegram 4096 ገደብ)። አንድ ነጠላ መስመር
+// ራሱ ከገደቡ ቢበልጥ በ $limit ተቆርጦ ይከፈላል — mb_substr
+// በየደረጃው $limit ፊደል ስለሚወስድ infinite loop አይሆንም።
+function notifySplitMessage(string $message, int $limit): array {
+    if ($limit < 1) {
+        $limit = 4000;
+    }
+    if (mb_strlen($message) <= $limit) {
+        return [$message];
+    }
+    $chunks = [];
+    $current = '';
+    $lines = explode("\n", $message);
+    foreach ($lines as $line) {
+        // ነጠላ መስመር ከገደቡ ሲበልጥ መጀመሪያ ቆርጦ ከፍል።
+        while (mb_strlen($line) > $limit) {
+            if ($current !== '') {
+                $chunks[] = $current;
+                $current = '';
+            }
+            $chunks[] = mb_substr($line, 0, $limit);
+            $line = mb_substr($line, $limit);
+        }
+        $candidate = $current === '' ? $line : $current . "\n" . $line;
+        if (mb_strlen($candidate) > $limit) {
+            $chunks[] = $current;
+            $current = $line;
+        } else {
+            $current = $candidate;
+        }
+    }
+    if ($current !== '') {
+        $chunks[] = $current;
+    }
+    return $chunks === [] ? [$message] : $chunks;
+}
+
 // POST JSON to the bot proxy. Returns ['transport_error' => bool,
 // 'status' => int, 'body' => array|null]. No curl extension is
 // installed in the Docker image, so this uses a stream context.
@@ -98,7 +136,10 @@ try {
         jsonError('መልእክቱ ባዶ ነው', 400);
     }
     // Telegram allows 4096 characters per message.
-    if (mb_strlen($message) > 4000) {
+    // 2026-12-04 (PR #52): overdue_alert ብቻ ከ 4000 በላይ
+    // ሲሆን ተከፍሎ ይላካል (notifySplitMessage) — ሌሎች
+    // actions ይህን ገደብ ይጠብቃሉ።
+    if ($action !== 'overdue_alert' && mb_strlen($message) > 4000) {
         jsonError('መልእክቱ በጣም ረጅም ነው (ከ 4000 ፊደላት በላይ)', 400);
     }
 
@@ -115,13 +156,40 @@ try {
 
     if ($action === 'overdue_alert') {
         // ያዘገዩ እቅዶች ማስጠንቀቂያ — የጽ/ቤት (Super Admin) ብቻ።
+        // 2026-12-04 (PR #52): 53 ያዘገዩ እቅዶች ዝርዝር ከ 4000
+        // ፊደላት ይበልጣል — መልእክቱ በ "\n" ድንበር ተከፍሎ
+        // በበርካታ መልእክቶች ይላካል (notifySplitMessage)።
+        // target: ከአፑ የተላከው የተዋቀረው የግሩፕ chat_id
+        // ሲሰጥ ወደ ግሩፕ ይላካል (ክፍሎች እንዲያዩት)፤
+        // ካልተሰጠ ወደ ጽ/ቤት chat ይመለሳል።
+        // This branch answers for itself and never reaches the
+        // shared single-recipient send below (jsonResponse exits).
         requireSuperAdmin($auth);
-        $chatId = notifyOfficeChatId($auth, $pdo, true);
-        $proxyPayload = ['text' => $message, 'parse_mode' => 'HTML'];
-        if ($chatId !== null) {
-            $proxyPayload['chat_id'] = $chatId;
+        $requestedChatId = trim((string)($input['chat_id'] ?? ''));
+        $chatId = $requestedChatId !== '' ? $requestedChatId : notifyOfficeChatId($auth, $pdo, true);
+        $chunks = notifySplitMessage($message, 4000);
+        $lastId = null;
+        $failedChunk = 0;
+        foreach ($chunks as $i => $chunk) {
+            $payload = ['text' => $chunk, 'parse_mode' => 'HTML'];
+            if ($chatId !== null) {
+                $payload['chat_id'] = $chatId;
+            }
+            $result = notifyPostJson($base . '/api/telegram/sendMessage', $payload, $secret);
+            $body = is_array($result['body']) ? $result['body'] : [];
+            if (empty($result['transport_error']) && ($body['ok'] ?? false) === true) {
+                $lastId = $body['result']['message_id'] ?? $lastId;
+            } else {
+                $failedChunk = $i + 1;
+                break;
+            }
         }
-        $url = $base . '/api/telegram/sendMessage';
+        if ($failedChunk > 0) {
+            logAudit($pdo, 'telegram_relay', 'notifications', 'overdue_alert', (int)$auth['user_id'], $auth['department_id'], ['action' => 'overdue_alert', 'ok' => false, 'failed_chunk' => $failedChunk, 'chunks' => count($chunks)]);
+            jsonResponse(['ok' => false, 'error' => 'ማስጠንቀቂያ መላክ አልተቻለም (ክፍል ' . $failedChunk . '/' . count($chunks) . ')']);
+        }
+        logAudit($pdo, 'telegram_relay', 'notifications', 'overdue_alert', (int)$auth['user_id'], $auth['department_id'], ['action' => 'overdue_alert', 'ok' => true, 'chunks' => count($chunks)]);
+        jsonResponse(['ok' => true, 'telegram_message_id' => $lastId, 'chunks' => count($chunks)]);
     } elseif ($action === 'group_chat_message') {
         // የውይይት (Chat) መልእክት — ማንኛውም የገባ ተጠቃሚ።
         // 2026-12-03 (PR #51): የ Chat tab መልእክት ከዚህ በፊት

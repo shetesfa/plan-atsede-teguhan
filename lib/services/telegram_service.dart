@@ -513,11 +513,27 @@ class TelegramService {
     // መንገዶች (ቀጥታ token / proxy Bearer) ሞተዋል፤
     // የቆየ token ከ 2026-11-25 bot መተካት ጀምሮ አይሰራም።
     // ካልተሳካ ወደ ቀደሙት መንገዶች ይመለሳል።
-    return await sendMessage(
+    final sent = await sendMessage(
       text: formattedText,
       relayAction: 'group_chat_message',
       relayChatId: savedChatId,
     );
+    // 2026-12-04 (PR #52): Telegram ከተላከ በኋላ ብቻ መልእክቱ
+    // በሰርቨር chat API ውስጥ ይቀመጣል — ሁሉም ተጠቃሚዎች
+    // በ Chat tab ታሪክ ውስጥ ያዩታል (reload በኋላም)።
+    // Best effort — መቀመጥ ካልተሳካ Telegram መላኩ አይበላሽም፤
+    // ምንም error toast አይታይም።
+    if (sent) {
+      try {
+        await ApiService().sendChatMessage({
+          'channel': 'ይፋዊ መመሪያዎች',
+          'message': text,
+        });
+      } catch (e) {
+        debugPrint('Chat history save failed (best effort): $e');
+      }
+    }
+    return sent;
   }
 
   /// በአገር ውስጥ የተጨመረ መልዕክት (Local optimistic insert)
