@@ -122,6 +122,19 @@ try {
             $proxyPayload['chat_id'] = $chatId;
         }
         $url = $base . '/api/telegram/sendMessage';
+    } elseif ($action === 'group_chat_message') {
+        // የውይይት (Chat) መልእክት — ማንኛውም የገባ ተጠቃሚ።
+        // 2026-12-03 (PR #51): የ Chat tab መልእክት ከዚህ በፊት
+        // በቀጥታ / proxy መንገድ ይላክ ነበር — የቆየ token
+        // (2026-11-25 bot ተቀይሯል) ስለሆነ ሁልጊዜ ይወድቅ
+        // ነበር። አሁን በሰርቨር relay በኩል ይላካል፤ target chat
+        // ከአፑ የተላከው chat_id ነው (የተዋቀረው የግሩፕ chat)።
+        $chatId = trim((string)($input['chat_id'] ?? ''));
+        if ($chatId === '') {
+            jsonError('Chat ID አልተሰጠም', 400);
+        }
+        $proxyPayload = ['chat_id' => $chatId, 'text' => $message, 'parse_mode' => 'HTML'];
+        $url = $base . '/api/telegram/sendMessage';
     } elseif ($action === 'report_notice') {
         // የእቅድ ክንውን ሪፖርት ማሳወቂያ — ማንኛውም የገባ ተጠቃሚ፣
         // ግን ሪፖርቱ ሲሰጥ የራሱ ክፍል ሪፖርት መሆን አለበት።

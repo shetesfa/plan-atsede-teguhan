@@ -752,6 +752,7 @@ class ApiService {
     required String action,
     required String message,
     String? reportId,
+    String? chatId,
   }) async {
     final url = Uri.parse('$baseUrl/notify.php');
     try {
@@ -762,6 +763,7 @@ class ApiService {
           'action': action,
           'message': message,
           if (reportId != null) 'report_id': reportId,
+          if (chatId != null) 'chat_id': chatId,
         }),
       ).timeout(const Duration(seconds: 15));
       if (res.statusCode == 200) {
