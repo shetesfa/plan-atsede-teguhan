@@ -238,13 +238,16 @@ class TelegramService {
   ///
   /// relayAction ሲሰጥ፣ መልእክቱ መጀመሪያ በሰርቨር relay (notify.php)
   /// በኩል ይላካል (2026-11-28) — bot token እና chat ID አያስፈልጉም፤
-  /// target chat ከሰርቨር በኩል ብቻ ነው። ካልተሳካ ወደ ቀደሙት መንገዶች ይመለሳል።
+  /// target chat ከሰርቨር በኩል ብቻ ነው። relayChatId ሲሰጥ፣
+  /// chat_id በ relay ጥሪ body ውስጥ ይላካል (group_chat_message)።
+  /// ካልተሳካ ወደ ቀደሙት መንገዶች ይመለሳል።
   static Future<bool> sendMessage({
     required String text,
     String? targetChatId,
     String parseMode = 'HTML',
     String? relayAction,
     String? relayReportId,
+    String? relayChatId,
   }) async {
     // አማራጭ 0፦ በሰርቨር relay በኩል (token አያስፈልግም)።
     if (relayAction != null) {
@@ -253,6 +256,7 @@ class TelegramService {
           action: relayAction,
           message: text,
           reportId: relayReportId,
+          chatId: relayChatId,
         );
         if (relayed) return true;
       } catch (e) {
@@ -504,7 +508,16 @@ class TelegramService {
     required String senderName,
   }) async {
     final formattedText = '<b>[$senderDept]</b> <i>$senderName</i>፦\n$text';
-    return await sendMessage(text: formattedText);
+    // 2026-12-03 (PR #51)፦ መጀመሪያ በሰርቨር relay
+    // (group_chat_message) በኩል ይሞከራል — የቆዩ
+    // መንገዶች (ቀጥታ token / proxy Bearer) ሞተዋል፤
+    // የቆየ token ከ 2026-11-25 bot መተካት ጀምሮ አይሰራም።
+    // ካልተሳካ ወደ ቀደሙት መንገዶች ይመለሳል።
+    return await sendMessage(
+      text: formattedText,
+      relayAction: 'group_chat_message',
+      relayChatId: savedChatId,
+    );
   }
 
   /// በአገር ውስጥ የተጨመረ መልዕክት (Local optimistic insert)
