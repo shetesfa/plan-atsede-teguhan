@@ -216,22 +216,38 @@ class _PlanCalendarScreenState extends State<PlanCalendarScreen> {
     }).toList();
   }
 
-  // ያዘገዩ (Overdue) እቅዶች - እስካሁን ያልተላለፉ እና ያልተጠናቀቁ
+  // ያዘገዩ (Overdue) እቅዶች — የዚህ ወር occurrence ብቻ፦ ቀኑ አልፎ
+  // ሪፖርት ያልቀረበለት። _isOccurrenceOverdue ብቻውን ቢጠቀም፣ በዚህ
+  // ወር occurrence የሌለው እቅድ (occ == null fallback) በስህተት
+  // ይካተት ነበር — ስለዚህ occurrence ያለው እቅድ ብቻ ይመረጣል።
   List<PlanItem> get _allOverduePlans {
     return widget.plans.where((p) {
-      if (p.isCompleted || p.isPostponed) return false;
-      final mes = p.months['መስ'] ?? '';
-      final tiq = p.months['ጥቅ'] ?? '';
-      return (mes.isNotEmpty && mes != '-') || (tiq.isNotEmpty && tiq != '-');
+      if (_occurrenceDate(p) == null) return false;
+      return _isOccurrenceOverdue(p);
     }).toList();
   }
 
-  /// ያዘገዩ እቅዶች ማስጠንቀቂያን በቀጥታ ወደ ቴሌግራም ግሩፕ መላክ
+  /// የዚህ ወር ያዘገየ ቀን ለአንድ እቅድ — አንድ እውነተኛ የኢትዮጵያ ቀን
+  /// ("የካቲት 28, 2019") እንጂ ብዙ ቀኖች ያሉት execution_time አይደለም።
+  String _overdueDateText(PlanItem item) {
+    final occ = _occurrenceDate(item);
+    if (occ != null) return formatEthiopianDate(occ);
+    if (item.dueDateEthiopian != null && item.dueDateEthiopian!.isNotEmpty) {
+      return item.dueDateEthiopian!;
+    }
+    if (item.dueDate != null) return formatEthiopianDate(item.dueDate!);
+    return item.executionTime;
+  }
+
+  /// ያዘገዩ እቅዶች ማስጠንቀቂያን በቀጥታ ወደ ቴሌግራም ግሩፕ መላክ —
+  /// 2026-12-04 (PR #53): የተመረጠው ወር ብቻ፣ በአንድ ክፍል አንድ
+  /// message፣ እያንዳንዱ እቅድ አንድ እውነተኛ ቀን ብቻ ያሳያል።
   Future<void> _sendOverdueAlertToTelegram() async {
+    final monthName = ethiopianMonths[selectedMonthIndex];
     final overdueList = _allOverduePlans;
     if (overdueList.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('በአሁኑ ወቅት ያዘገየ ምንም እቅድ የለም! ሁሉም በጥሩ ሁኔታ ላይ ነው።'), backgroundColor: AppTheme.greenSuccess),
+        SnackBar(content: Text('በ$monthName ወር ያዘገየ ምንም እቅድ የለም! ሁሉም በጥሩ ሁኔታ ላይ ነው።'), backgroundColor: AppTheme.greenSuccess),
       );
       return;
     }
@@ -243,45 +259,49 @@ class _PlanCalendarScreenState extends State<PlanCalendarScreen> {
 
     setState(() => isSendingAlert = true);
 
-    final buffer = StringBuffer();
-    buffer.writeln('🚨 <b>ይፋዊ የእቅድ ክትትል እና የጊዜ ማሳሰቢያ ማስጠንቀቂያ</b>');
-    buffer.writeln('🏛 <b>ዐጸደ ትጉሃን ሰ/ት/ቤት ዋና ጽ/ቤት</b>\n');
-    buffer.writeln('በጥቅምት ወር መርሃ-ግብር መሰረት የማስፈጸሚያ ጊዜያቸው ያለፈባቸው (ያዘገዩ) እቅዶች ዝርዝር፦\n');
-
     final Map<String, List<PlanItem>> grouped = {};
     for (var plan in overdueList) {
       grouped.putIfAbsent(plan.departmentName, () => []).add(plan);
     }
 
-    int deptIndex = 1;
-    grouped.forEach((dept, items) {
+    var failedCount = 0;
+    var deptIndex = 1;
+    for (final entry in grouped.entries) {
+      final dept = entry.key;
+      final items = entry.value;
+      final buffer = StringBuffer();
+      buffer.writeln('🚨 <b>ይፋዊ የእቅድ ክትትል እና የጊዜ ማሳሰቢያ ማስጠንቀቂያ</b>');
+      buffer.writeln('🏛 <b>ዐጸደ ትጉሃን ሰ/ት/ቤት ዋና ጽ/ቤት</b>\n');
+      buffer.writeln('በ$monthName ወር መርሃ-ግብር መሰረት የማስፈጸሚያ ጊዜያቸው ያለፈባቸው (ያዘገዩ) እቅዶች ዝርዝር፦\n');
       buffer.writeln('<b>$deptIndex. $dept (${items.length} ያዘገዩ እቅዶች)፦</b>');
       for (var p in items) {
         final taskName = p.detailTask.isNotEmpty ? p.detailTask : p.mainTask;
-        buffer.writeln('  • <i>$taskName</i> (የቀደመ ጊዜ፦ ${p.executionTime})');
+        buffer.writeln('  • <i>$taskName</i> (የቀደመ ጊዜ፦ ${_overdueDateText(p)})');
       }
       buffer.writeln('');
+      buffer.writeln('⚠️ <b>ማሳሰቢያ ለክፍላት ኃላፊዎች፦</b>');
+      buffer.writeln('ያዘገዩ እቅዶችን ሪፖርት በአፑ በኩል እንዲያቀርቡ ወይም ወደፊት የሚከናወኑ ከሆነ <b>ቀኑን እንዲያስተላልፉ (Postpone)</b> በአክብሮት እናሳስባለን።');
+
+      final ok = await TelegramService.sendMessage(
+        text: buffer.toString(),
+        relayAction: 'overdue_alert',
+        // 2026-12-04 (PR #52): ማስጠንቀቂያው ወደ ግሩፕ ይላካል —
+        // የተዋቀረው የግሩፕ Chat ID ከአፑ ይላካል፤ ካልተዋቀረ
+        // ሰርቨሩ ወደ ጽ/ቤት chat ይመለሳል።
+        relayChatId: TelegramService.savedChatId,
+      );
+      if (!ok) {
+        failedCount++;
+      }
       deptIndex++;
-    });
-
-    buffer.writeln('⚠️ <b>ማሳሰቢያ ለክፍላት ኃላፊዎች፦</b>');
-    buffer.writeln('ያዘገዩ እቅዶችን ሪፖርት በአፑ በኩል እንዲያቀርቡ ወይም ወደፊት የሚከናወኑ ከሆነ <b>ቀኑን እንዲያስተላልፉ (Postpone)</b> በአክብሮት እናሳስባለን።');
-
-    final success = await TelegramService.sendMessage(
-      text: buffer.toString(),
-      relayAction: 'overdue_alert',
-      // 2026-12-04 (PR #52): ማስጠንቀቂያው ወደ ግሩፕ ይላካል —
-      // የተዋቀረው የግሩፕ Chat ID ከአፑ ይላካል፤ ካልተዋቀረ
-      // ሰርቨሩ ወደ ጽ/ቤት chat ይመለሳል።
-      relayChatId: TelegramService.savedChatId,
-    );
+    }
     setState(() => isSendingAlert = false);
 
     if (mounted) {
-      if (success) {
+      if (failedCount == 0) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('የ${overdueList.length} ያዘገዩ እቅዶች ማስጠንቀቂያ ወደ ቴሌግራም ግሩፕ ተልኳል!'),
+            content: Text('የ${grouped.length} ክፍሎች (${overdueList.length} እቅዶች) ማስጠንቀቂያ ወደ ቴሌግራም ግሩፕ ተልኳል!'),
             backgroundColor: AppTheme.greenSuccess,
           ),
         );
