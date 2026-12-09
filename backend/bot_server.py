@@ -485,6 +485,74 @@ def _send_telegram_message(text):
     return _send_telegram_message_to(CHAT_ID, text)
 
 
+_ETH_MONTHS = ["መስከረም", "ጥቅምት", "ህዳር", "ታህሳስ", "ጥር", "የካቲት",
+               "መጋቢት", "ሚያዝያ", "ግንቦት", "ሰኔ", "ሐምሌ", "ነሐሴ", "ጳጉሜ"]
+
+
+def _ethiopian_date_text(iso_date):
+    """Gregorian ISO date -> Ethiopian text, e.g. '2026-12-09' -> 'ህዳር 30, 2019'.
+
+    Returns '' when the value is not a readable ISO date.
+    """
+    try:
+        year, month, day = (int(part) for part in str(iso_date)[:10].split("-"))
+        _dt(year, month, day)  # validate the Gregorian date
+    except (ValueError, TypeError):
+        return ""
+    a = (14 - month) // 12
+    y = year + 4800 - a
+    m = month + 12 * a - 3
+    jdn = (day + (153 * m + 2) // 5 + 365 * y + y // 4 - y // 100
+           + y // 400 - 32045)
+    r = (jdn - 1723856) % 1461
+    n = r % 365 + 365 * (r // 1460)
+    eth_year = 4 * ((jdn - 1723856) // 1461) + (r // 365) - (r // 1460)
+    eth_month = n // 30 + 1
+    eth_day = n % 30 + 1
+    if not 1 <= eth_month <= 13:
+        return ""
+    return f"{_ETH_MONTHS[eth_month - 1]} {eth_day}, {eth_year}"
+
+
+def _plan_due_text(plan):
+    """ONE real due date for display (PR #54).
+
+    The raw execution_time lists every window (e.g. 'ጥቅ (29), የካ (28)'),
+    which confused readers; the PHP payload's parsed due_date is the
+    plan's real due date. Raw text is only a last resort.
+    """
+    return _ethiopian_date_text(plan.get("due_date")) or str(
+        plan.get("execution_time") or "")
+
+
+def _split_message(text, limit=4000):
+    """Split a message into <=limit-char chunks at line boundaries.
+
+    Telegram rejects messages over 4096 chars; a single over-long
+    line is hard-split (same approach as PR #52's notifySplitMessage).
+    """
+    if len(text) <= limit:
+        return [text]
+    chunks = []
+    current = ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 @app.route("/api/scheduler/run", methods=["POST", "OPTIONS"])
 def scheduler_run():
     if request.method == "OPTIONS":
@@ -518,26 +586,60 @@ def scheduler_run():
 
     sent_items = []
     failed = []
-    for plan in due_soon:
-        dept = _html.escape(str(plan.get("department_name") or plan.get("department_id") or ""))
-        task = _html.escape(str(plan.get("main_task") or plan.get("detail_task") or "እቅድ"))
-        when = _html.escape(str(plan.get("execution_time") or ""))
-        text = (f"⏰ <b>ማሳሰቢያ</b>\nየ<b>{dept}</b> እቅድ “{task}” ቀኑ <b>{when}</b> ነው። "
-                f"ሪፖርት ገና አልገባም — እባክዎ ሪፖርት ያስገቡ።")
-        if _send_telegram_message(text):
-            sent_items.append({"plan_id": plan["id"], "kind": "reminder"})
-        else:
-            failed.append({"plan_id": plan["id"], "kind": "reminder"})
+
+    # 2026-12-09 (PR #54): ONE office message per department, listing
+    # all of that department's plans (Tesfa's rule — the per-plan
+    # loops sent 40+ messages at once). mark_sent semantics are
+    # unchanged: kind 'reminder' for due_soon, 'escalation' for
+    # overdue, recorded per plan; a department message succeeding
+    # marks all its plans sent, failing marks them failed.
+    departments = {}
     for plan in overdue:
-        dept = _html.escape(str(plan.get("department_name") or plan.get("department_id") or ""))
-        task = _html.escape(str(plan.get("main_task") or plan.get("detail_task") or "እቅድ"))
-        when = _html.escape(str(plan.get("execution_time") or ""))
-        text = (f"🚨 <b>ለፅ/ቤት ማሳሰቢያ — ሪፖርት ዘግይቷል</b>\nየ<b>{dept}</b> እቅድ “{task}” "
-                f"ቀኑ አልፏል (<b>{when}</b>) እና ሪፖርት አልተላከም። እባክዎ ክፍሉን ያነጋግሩ።")
-        if _send_telegram_message(text):
-            sent_items.append({"plan_id": plan["id"], "kind": "escalation"})
-        else:
-            failed.append({"plan_id": plan["id"], "kind": "escalation"})
+        group = departments.setdefault(
+            plan.get("department_id") or "",
+            {"name": plan.get("department_name") or plan.get("department_id") or "ክፍል",
+             "overdue": [], "due_soon": []})
+        group["overdue"].append(plan)
+    for plan in due_soon:
+        group = departments.setdefault(
+            plan.get("department_id") or "",
+            {"name": plan.get("department_name") or plan.get("department_id") or "ክፍል",
+             "overdue": [], "due_soon": []})
+        group["due_soon"].append(plan)
+
+    for group in departments.values():
+        dept = _html.escape(str(group["name"]))
+        counts = []
+        if group["overdue"]:
+            counts.append(f"የዘገዩ፦ {len(group['overdue'])}")
+        if group["due_soon"]:
+            counts.append(f"ቀናቸው የደረሰ፦ {len(group['due_soon'])}")
+        icon = "🚨" if group["overdue"] else "⏰"
+        lines = [f"{icon} <b>ለፅ/ቤት ማሳሰቢያ — {dept}</b>",
+                 " • ".join(counts)]
+        if group["overdue"]:
+            lines.append("")
+            lines.append("🚨 <b>የዘገዩ (ሪፖርት አልገባም)፦</b>")
+            for plan in group["overdue"]:
+                task = _html.escape(str(plan.get("main_task") or plan.get("detail_task") or "እቅድ"))
+                when = _html.escape(_plan_due_text(plan))
+                lines.append(f"• “{task}” — ቀኑ፦ <b>{when}</b>")
+        if group["due_soon"]:
+            lines.append("")
+            lines.append("⏰ <b>ቀናቸው የደረሰ፦</b>")
+            for plan in group["due_soon"]:
+                task = _html.escape(str(plan.get("main_task") or plan.get("detail_task") or "እቅድ"))
+                when = _html.escape(_plan_due_text(plan))
+                lines.append(f"• “{task}” — ቀኑ፦ <b>{when}</b>")
+        lines.append("")
+        lines.append("<i>እባክዎ ክፍሉን ያነጋግሩ — ሪፖርት በአፕ ውስጥ እንዲገባ ያድርጉ።</i>")
+        chunks = _split_message("\n".join(lines))
+        results = [_send_telegram_message(chunk) for chunk in chunks]
+        target = sent_items if all(results) else failed
+        for plan in group["overdue"]:
+            target.append({"plan_id": plan["id"], "kind": "escalation"})
+        for plan in group["due_soon"]:
+            target.append({"plan_id": plan["id"], "kind": "reminder"})
 
     # 2026-11-26 (bot upgrade): per-user reminders — each linked user
     # gets ONLY their own department's plans in their own chat.
@@ -552,19 +654,22 @@ def scheduler_run():
         lines = []
         for plan in entry.get("overdue", []) or []:
             task = _html.escape(str(plan.get("main_task") or plan.get("detail_task") or "እቅድ"))
-            when = _html.escape(str(plan.get("execution_time") or ""))
+            when = _html.escape(_plan_due_text(plan))
             lines.append(f"🚨 <b>ዘግይቷል፦</b> “{task}” (<b>{when}</b>)")
         for plan in entry.get("due_soon", []) or []:
             task = _html.escape(str(plan.get("main_task") or plan.get("detail_task") or "እቅድ"))
-            when = _html.escape(str(plan.get("execution_time") or ""))
+            when = _html.escape(_plan_due_text(plan))
             lines.append(f"⏰ <b>ቀኑ ደርሷል፦</b> “{task}” (<b>{when}</b>)")
         if not lines:
             continue
         name = _html.escape(str(entry.get("full_name") or ""))
         dept = _html.escape(str(entry.get("department_name") or ""))
+        body = "\n".join(lines[:10])
+        if len(lines) > 10:
+            body += f"\n… +{len(lines) - 10} ተጨማሪ እቅዶች"
         text = (f"ሰላም <b>{name}</b> 🕊️\n"
-                f"የ<b>{dept}</b> እቅዶችህ ማሳሰቢያ፦\n\n" + "\n".join(lines[:10]) +
-                "\n\n<i>ሪፖርት በአፕ ውስጥ አስገባ።</i>")
+                f"የ<b>{dept}</b> እቅዶችዎ ማሳሰቢያ፦\n\n" + body +
+                "\n\n<i>እባክዎ ሪፖርት በአፕ ውስጥ ያስገቡ።</i>")
         if _send_telegram_message_to(chat_id, text):
             user_sent += 1
             for plan in entry.get("overdue", []) or []:
